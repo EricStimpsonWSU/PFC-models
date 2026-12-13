@@ -13,12 +13,16 @@ order          = 1
 external_V     = true
 status          = "active"
 
-[state]                           # where docs/EXPERIMENTS.md finds the state; fields = [model].fields
+[state]                           # where docs/EXPERIMENTS.md finds the state
 time     = "State.t"
 params   = "Model"
 geometry = "Geometry"
 extra    = ["State.M", "State.phi_min", "State.phi_max"]   # adaptive ETD shift (OptimizeM)
 on_restore = "RestoreStepper"
+
+[state.fields]                    # restored on resume; recorded every frame by default
+phi = "phi"
+V   = "_externalV.V"              # external potential (RestoreStepper refreshes V_hat, lap V)
 
 [provenance]
 source  = "Z:/active-research/phase-field-crystal/log/gpu-spectral-extV-implementation"

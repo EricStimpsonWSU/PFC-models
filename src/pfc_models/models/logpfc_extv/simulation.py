@@ -380,11 +380,15 @@ class Simulation:
 
   def RestoreStepper(self):
     """
-    After State.M, State.phi_min and State.phi_max are restored from a
-    checkpoint (pfc_models.io, [state] extra in model.toml), rebuild the
-    kernels for that M so the resumed trajectory is the uninterrupted one.
-    With phi_min unset the first TimeStep initializes M, as in a fresh run.
+    After a restore from a checkpoint (pfc_models.io; [state] in model.toml):
+    the external potential V is restored in real space, so recompute V_hat and
+    lap V from it exactly as SetPotential does; State.M, State.phi_min and
+    State.phi_max are restored, so rebuild the kernels for that M. Either way the
+    resumed trajectory is the uninterrupted one. With phi_min unset the first
+    TimeStep initializes M, as in a fresh run.
     """
+    self._externalV.V_hat[...] = cp.fft.rfft2(self._externalV.V)
+    self._CalcLapV()
     if self.State.phi_min is not None:
       self._SetM(self.State.M)
 
