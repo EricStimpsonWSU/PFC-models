@@ -343,18 +343,30 @@ class Simulation:
     N_mu_min = self.Model.g * phi_min**2 + phi_min**3 + np.log(phi_min)
     M_optimal = (N_mu_max - N_mu_min) / (phi_max - phi_min)
 
-    # Update the linear kernel of μ with the new M
+    # Update the linear kernels with the new M
+    self._SetM(M_optimal)
+
+    # Update the stored M value and the min/max of φ
+    self.State.phi_min = phi_min
+    self.State.phi_max = phi_max
+    self.State.M = M_optimal
+    print(f"Optimized M: {M_optimal:.4e}, New φ range: ({phi_min:.4e}, {phi_max:.4e})")
+
+  def _SetM(self, M):
+    """
+    Recompute the linear kernel of μ and the ETD coefficients for shift M.
+    """
     derivativeKernels = self.State.derivativeKernels
     model = self.Model
 
     self.State.kernel_lin_mu[...] = cp.asarray(
-      GetLinearKernel_mu(model, derivativeKernels, M=M_optimal),
+      GetLinearKernel_mu(model, derivativeKernels, M=M),
       dtype=cpFloatType,
     )
     dt = self.Model.dt
 
     kernel_lin_phi = cp.asarray(
-      GetLinearKernel_phi(model, derivativeKernels, M=M_optimal), dtype=cpFloatType
+      GetLinearKernel_phi(model, derivativeKernels, M=M), dtype=cpFloatType
     )
     kernel_linexp_phidt, kernel_nonlinexp_phidt = kernel_etd(
       kernel_lin_phi, dt, small_z_tol=self.Model.smallZTol
@@ -366,11 +378,15 @@ class Simulation:
       kernel_nonlinexp_phidt, dtype=cpFloatType
     )
 
-    # Update the stored M value and the min/max of φ
-    self.State.phi_min = phi_min
-    self.State.phi_max = phi_max
-    self.State.M = M_optimal
-    print(f"Optimized M: {M_optimal:.4e}, New φ range: ({phi_min:.4e}, {phi_max:.4e})")
+  def RestoreStepper(self):
+    """
+    After State.M, State.phi_min and State.phi_max are restored from a
+    checkpoint (pfc_models.io, [state] extra in model.toml), rebuild the
+    kernels for that M so the resumed trajectory is the uninterrupted one.
+    With phi_min unset the first TimeStep initializes M, as in a fresh run.
+    """
+    if self.State.phi_min is not None:
+      self._SetM(self.State.M)
 
   def ValidatePhiRange(self):
     """

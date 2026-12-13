@@ -13,6 +13,13 @@ order          = 1
 external_V     = true
 status          = "active"
 
+[state]                           # where docs/EXPERIMENTS.md finds the state; fields = [model].fields
+time     = "State.t"
+params   = "Model"
+geometry = "Geometry"
+extra    = ["State.M", "State.phi_min", "State.phi_max"]   # adaptive ETD shift (OptimizeM)
+on_restore = "RestoreStepper"
+
 [provenance]
 source  = "Z:/active-research/phase-field-crystal/log/gpu-spectral-extV-implementation"
 migrated = true
