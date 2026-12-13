@@ -48,6 +48,16 @@ self-contained `simulation.py` per model variant.
   through the exhausted-recursion exception. Documented in S01
   (`warrior\phase-diagram\reconciliation.md` §4); fixed when the minimiser
   moves here in S02 (pass dt through, explicit convergence criterion, test).
+- **2026-12-13.** Simulation state is stored as HDF5 through `pfc_models.io.Experiment`
+  (docs/EXPERIMENTS.md): an experiment directory of one file per named stage, frames
+  float32 by default (float64 by exception; initial/final/checkpoint always float64),
+  per-frame step and cumulative time, full parameters per stage, atomic checkpoints,
+  SIGUSR1/SIGTERM preemption with exit 3, resubmission skips finished stages. Each
+  catalogue model declares its state in `model.toml` `[state]`; anything else the
+  trajectory depends on goes in `extra` (logpfc_extv: the adaptive ETD shift M, restored
+  through `RestoreStepper()`, a no-physics-change split of `OptimizeM`). Validated by
+  50-kill and preemption tests and by a resumed logpfc_extv glide run bit-identical to the
+  original 268-frame series.
 
 ## Open
 
