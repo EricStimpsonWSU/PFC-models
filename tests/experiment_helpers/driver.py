@@ -1,4 +1,4 @@
-"""Three-stage toy experiment, run as a separate process by the kill and
+"""Four-stage toy experiment, run as a separate process by the kill and
 preemption tests:  python driver.py ROOT [SLEEP_PER_FRAME] [--forbid-body]"""
 import sys
 import time
@@ -6,6 +6,7 @@ import time
 import numpy as np
 
 from experiment_helpers import toy_sim as toy
+from pfc_models.analysis.coarsen import coarsen
 from pfc_models.io import Experiment
 
 root = sys.argv[1]
@@ -49,11 +50,34 @@ def minimize(st, sim):
         time.sleep(pause)
 
 
+def noisy_climb(st, sim):
+    guard()
+    while st.step < 400:
+        sim.Pot.V[...] = np.roll(sim.Pot.V, 1, axis=1)   # V moves; only a restore recovers it
+        for _ in range(10):
+            sim.TimeStep()
+        st.write(sim, step=st.step + 10)
+        time.sleep(pause)
+
+
+def phi_coarse(sim):
+    return coarsen(sim.phi, 1.0, sim.Geometry)
+
+
 with Experiment.create_or_open(root, "toy", {"Nx": 36, "Ny": 32, "seed": 0},
-                               state=toy.STATE, checkpoint_every=3) as exp:
+                               state=toy.STATE, checkpoint_every=3,
+                               record={"phi": {}, "V": {"every": 5}}) as exp:
     sim = toy.ToySim()
     sim = exp.stage("relax", sim, relax)
     sim.phi[5, 5] += 1.0                           # a "vacancy": edit between stages
     sim = exp.stage("anneal", sim, anneal, varying=("D",))
-    sim = exp.stage("minimize", sim, minimize, evolution="minimization", method="damped mean")
+    sim = exp.stage("minimize", sim, minimize, evolution="minimization", method="damped mean",
+                    record={"phi": {}})
+    yy, xx = np.mgrid[0:32, 0:36]
+    sim.Pot.V[...] = 0.2 * np.exp(-((xx - 9) ** 2 + (yy - 16) ** 2) / 8.0)   # switch on V
+    sim.Model.noise_amp = np.float64(0.05)                                    # and noise
+    sim = exp.stage("noisy climb", sim, noisy_climb,
+                    record={"phi": {}, "V": {"every": 3},
+                            "noise": {"dtype": np.float64, "every": 2},
+                            "phi_coarse": phi_coarse})
 print("DONE", flush=True)

@@ -1,20 +1,21 @@
 """Stage files: one HDF5 file per experiment stage (docs/EXPERIMENTS.md).
 
-Layout
-------
+Layout (schema 2)
+-----------------
     /                attrs: schema, experiment_id, index, name, parent, evolution,
                             method, model, status, created, completed, note, varying,
-                            fields, code_*
+                            state_fields, recorded (JSON), code_*
     /params          the full parameter set at stage start (attrs; large arrays as datasets)
     /geometry        attrs Nx, Ny, Lx, Ly, dx, dy
-    /initial/<f>     float64 start state (restart point when no checkpoint exists)
-    /initial_extra   attrs: the model's extra stepper state at stage start
-    /frames/<f>      (n, Ny, Nx) frames, float32 unless asked otherwise
-    /frames/step     (n,) int64, dimension scale on axis 0
+    /initial/<f>     float64 state fields at stage start (restart point without checkpoint)
+    /initial_extra   attrs: extra stepper state and random-generator state at stage start
+    /frames/step     (n,) int64, dimension scale on axis 0 of per-frame data
     /frames/time     (n,) float64 (dynamics stages)
     /frames/<name>   (n,) float64 varying parameters and per-frame observables
+    /frames/<array>  (m, ...) a recorded array; attrs kind (state | available | driver)
+                     and every: it holds frames 0, every, 2*every, ... so m = ceil(n/every)
     /frames/x, y     coordinates, dimension scales on the spatial axes
-    /final/<f>       float64 end state, written on completion (+ /final/extra)
+    /final/<f>       float64 state fields at completion; /final/params, /final/extra
 
 /frames attrs["n_frames"] is written *after* a frame's data, so it always counts
 whole frames; anything past it (a crash between resize and commit) is ignored by
@@ -26,13 +27,14 @@ Every open uses locking=False: HDF5 file locking is unreliable on network drives
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import os
 from typing import Any, Iterable, Mapping
 
 import h5py
 import numpy as np
 
-SCHEMA = 1
+SCHEMA = 2
 COMPRESSION = {"compression": "gzip", "compression_opts": 1, "shuffle": True}
 _ATTR_ARRAY_MAX = 4096
 _RESERVED = {"step", "time", "x", "y"}
@@ -44,6 +46,11 @@ def now() -> str:
 
 def h5open(path, mode="r") -> h5py.File:
     return h5py.File(path, mode, locking=False)
+
+
+def n_stored(n_frames: int, every: int) -> int:
+    """How many of the first n_frames frames an every-n-th array holds."""
+    return (n_frames + every - 1) // every
 
 
 # attribute encoding ---------------------------------------------------------
@@ -83,8 +90,10 @@ def get_mapping(group: h5py.Group) -> dict[str, Any]:
     return out
 
 
-def _str_list(values: Iterable[str]) -> np.ndarray:
-    return np.array(list(values), dtype=h5py.string_dtype())
+def _str_list(values: Iterable[str]):
+    values = list(values)
+    return np.array(values, dtype=h5py.string_dtype()) if values \
+        else h5py.Empty(h5py.string_dtype())
 
 
 def _decode_list(value) -> list[str]:
@@ -96,13 +105,19 @@ def _decode_list(value) -> list[str]:
 # writing ----------------------------------------------------------------------
 def create_stage(path, *, attrs: Mapping[str, Any], params: Mapping[str, Any],
                  geometry: Mapping[str, Any], initial: Mapping[str, np.ndarray],
-                 dtype=np.float32, with_time: bool = True,
-                 varying: Iterable[str] = (), extra: Mapping[str, Any] | None = None) -> None:
-    """Create a stage file with its metadata and float64 start state, no frames yet."""
+                 record: Mapping[str, Mapping[str, Any]], frame0: Mapping[str, np.ndarray],
+                 with_time: bool = True, varying: Iterable[str] = (),
+                 extra: Mapping[str, Any] | None = None) -> None:
+    """Create a stage file with its metadata and float64 start state, no frames yet.
+
+    record: name -> {"kind", "dtype", "every"}; frame0: name -> the array at frame 0,
+    which fixes each recorded array's shape.
+    """
     varying = tuple(varying)
-    clash = _RESERVED.intersection(varying) | _RESERVED.intersection(initial)
+    clash = _RESERVED.intersection(varying) | _RESERVED.intersection(record) | \
+        set(varying).intersection(record)
     if clash:
-        raise ValueError(f"names reserved by the stage layout: {sorted(clash)}")
+        raise ValueError(f"names reserved or used twice in the stage layout: {sorted(clash)}")
     tmp = os.fspath(path) + ".tmp"
     with h5open(tmp, "w") as f:
         f.attrs["schema"] = SCHEMA
@@ -111,8 +126,12 @@ def create_stage(path, *, attrs: Mapping[str, Any], params: Mapping[str, Any],
         f.attrs["status"] = "running"
         f.attrs["created"] = now()
         f.attrs["completed"] = ""
-        f.attrs["fields"] = _str_list(initial)
-        f.attrs["varying"] = _str_list(varying) if varying else h5py.Empty(h5py.string_dtype())
+        f.attrs["state_fields"] = _str_list(initial)
+        f.attrs["varying"] = _str_list(varying)
+        f.attrs["recorded"] = json.dumps(
+            {k: {"kind": v["kind"], "dtype": np.dtype(v["dtype"]).name, "every": int(v["every"]),
+                 **({"source": v["source"]} if "source" in v else {})}
+             for k, v in record.items()})
         put_mapping(f.create_group("params"), params)
         put_mapping(f.create_group("geometry"), geometry)
 
@@ -136,14 +155,20 @@ def create_stage(path, *, attrs: Mapping[str, Any], params: Mapping[str, Any],
         y = fr.create_dataset("y", data=np.arange(Ny) * float(geometry["dy"]))
         x.make_scale("x")
         y.make_scale("y")
-        for name, arr in initial.items():
-            shape = np.shape(arr)
+        for name, spec in record.items():
+            arr = np.asarray(frame0[name])
+            dtype = np.dtype(spec["dtype"])
+            if np.iscomplexobj(arr) and dtype.kind != "c":
+                dtype = np.result_type(dtype, np.complex64)
+            shape = arr.shape
             ds = fr.create_dataset(name, shape=(0, *shape), maxshape=(None, *shape),
-                                   dtype=np.dtype(dtype) if not np.iscomplexobj(arr)
-                                   else np.result_type(dtype, np.complex64),
-                                   chunks=(1, *shape), **COMPRESSION)
-            ds.dims[0].attach_scale(step)
-            if len(shape) == 2:                   # arrays are indexed [y, x]
+                                   dtype=dtype, chunks=(1, *shape) if shape else (1024,),
+                                   **(COMPRESSION if arr.ndim >= 2 else {}))
+            ds.attrs["kind"] = spec["kind"]
+            ds.attrs["every"] = int(spec["every"])
+            if spec["every"] == 1:
+                ds.dims[0].attach_scale(step)
+            if shape == (Ny, Nx):                 # arrays are indexed [y, x]
                 ds.dims[1].attach_scale(y)
                 ds.dims[2].attach_scale(x)
         for name in varying:
@@ -158,27 +183,46 @@ def _scalar_dataset(frames: h5py.Group, name: str, n: int) -> h5py.Dataset:
     return ds
 
 
-def append_frame(path, *, fields: Mapping[str, np.ndarray], step: int,
+def _recorded(f: h5py.File) -> dict[str, dict]:
+    if "recorded" in f.attrs:
+        return json.loads(f.attrs["recorded"])
+    # schema 1: every state field recorded every frame
+    return {name: {"kind": "state", "dtype": f["frames"][name].dtype.name, "every": 1}
+            for name in _decode_list(f.attrs["fields"])}
+
+
+def due(record: Mapping[str, Mapping[str, Any]], frame_index: int) -> list[str]:
+    """Recorded arrays stored at this frame index."""
+    return [k for k, v in record.items() if frame_index % int(v["every"]) == 0]
+
+
+def append_frame(path, *, arrays: Mapping[str, np.ndarray], step: int,
                  time: float | None = None, scalars: Mapping[str, float] | None = None) -> int:
     """Append one frame; open, write, flush, close. Returns the new frame count.
 
-    Datasets are cut back to n_frames first, so a frame half-written by a killed
-    process is overwritten rather than kept.
+    `arrays` must hold exactly the recorded arrays due at this frame index.
     """
     scalars = dict(scalars or {})
     with h5open(path, "a") as f:
         fr = f["frames"]
         n = int(fr.attrs["n_frames"])
-        names = _decode_list(f.attrs["fields"])
-        if set(fields) != set(names):
-            raise ValueError(f"frame has fields {sorted(fields)}, stage has {names}")
+        record = _recorded(f)
+        wanted = set(due(record, n))
+        if set(arrays) != wanted:
+            raise ValueError(f"frame {n} needs arrays {sorted(wanted)}, got {sorted(arrays)}")
         for name in scalars:
-            if name in _RESERVED or name in names:
-                raise ValueError(f"per-frame value name {name!r} is reserved")
+            if name in _RESERVED or name in record:
+                raise ValueError(f"per-frame value name {name!r} is reserved or an array name")
             if name not in fr:
                 _scalar_dataset(fr, name, n)
         for key, ds in fr.items():
             if key in ("x", "y"):
+                continue
+            if key in record:
+                if key in arrays:
+                    m = n_stored(n, int(record[key]["every"]))
+                    ds.resize(m + 1, axis=0)
+                    ds[m] = np.asarray(arrays[key])
                 continue
             ds.resize(n + 1, axis=0)
             if key == "step":
@@ -187,8 +231,6 @@ def append_frame(path, *, fields: Mapping[str, np.ndarray], step: int,
                 if time is None:
                     raise ValueError("dynamics stage: a frame needs a time")
                 ds[n] = time
-            elif key in fields:
-                ds[n] = np.asarray(fields[key])
             else:
                 ds[n] = scalars.get(key, np.nan)
         f.flush()
@@ -201,8 +243,13 @@ def truncate(path, n_frames: int) -> None:
     """Keep only the first n_frames frames (used when a stage resumes)."""
     with h5open(path, "a") as f:
         fr = f["frames"]
+        record = _recorded(f)
         for key, ds in fr.items():
-            if key not in ("x", "y"):
+            if key in ("x", "y"):
+                continue
+            if key in record:
+                ds.resize(n_stored(n_frames, int(record[key]["every"])), axis=0)
+            else:
                 ds.resize(n_frames, axis=0)
         fr.attrs["n_frames"] = n_frames
 
@@ -231,10 +278,10 @@ def set_status(path, status: str) -> None:
 
 # reading -----------------------------------------------------------------------
 class Frames:
-    """A field's frames, limited to whole frames (n_frames)."""
+    """A recorded array's stored frames, limited to whole frames."""
 
-    def __init__(self, ds: h5py.Dataset, n: int):
-        self._ds, self._n = ds, n
+    def __init__(self, ds: h5py.Dataset, n: int, every: int = 1):
+        self._ds, self._n, self.every = ds, n, every
 
     def __len__(self) -> int:
         return self._n
@@ -252,7 +299,7 @@ class Frames:
         if isinstance(first, (int, np.integer)):
             i = int(first) + (self._n if first < 0 else 0)
             if not 0 <= i < self._n:
-                raise IndexError(f"frame {first} out of range for {self._n} frames")
+                raise IndexError(f"frame {first} out of range for {self._n} stored frames")
             return self._ds[(i, *rest)]
         if isinstance(first, slice):
             start, stop, step = first.indices(self._n)
@@ -277,10 +324,15 @@ class StageReader:
         self._f = h5open(path, "r")
         self.attrs = {k: (v.decode() if isinstance(v, bytes) else v)
                       for k, v in self._f.attrs.items()}
+        self.schema = int(self.attrs.get("schema", 1))
         self.name = self.attrs["name"]
         self.index = int(self.attrs["index"])
         self.status = self.attrs["status"]
-        self.fields = _decode_list(self._f.attrs["fields"])
+        self.recorded = _recorded(self._f)
+        self.fields = list(self.recorded)                       # recorded arrays
+        self.state_fields = _decode_list(self._f.attrs["state_fields"]
+                                         if "state_fields" in self._f.attrs
+                                         else self._f.attrs["fields"])
         self.varying = _decode_list(self._f.attrs["varying"])
         self.n_frames = int(self._f["frames"].attrs["n_frames"])
         self.params = get_mapping(self._f["params"])
@@ -296,22 +348,33 @@ class StageReader:
         self.close()
 
     def __repr__(self):
+        rec = ", ".join(f"{k}" + (f"/{v['every']}" if v["every"] > 1 else "")
+                        for k, v in self.recorded.items())
         return (f"<stage {self.index:02d} {self.name!r} {self.status}, "
-                f"{self.n_frames} frames, fields {self.fields}>")
+                f"{self.n_frames} frames, recorded {rec}>")
 
     def field(self, name: str) -> Frames:
-        return Frames(self._f["frames"][name], self.n_frames)
+        every = int(self.recorded[name]["every"])
+        return Frames(self._f["frames"][name], n_stored(self.n_frames, every), every)
 
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
-        if name in self.fields:
+        if name in self.recorded:
             return self.field(name)
         raise AttributeError(name)
 
     def values(self, name: str) -> np.ndarray:
         """A per-frame 1-D array: step, time, a varying parameter or an observable."""
         return self._f["frames"][name][: self.n_frames]
+
+    def steps_of(self, name: str) -> np.ndarray:
+        """The step of each stored frame of a recorded array."""
+        return self.step[:: int(self.recorded[name]["every"])]
+
+    def times_of(self, name: str) -> np.ndarray | None:
+        t = self.time
+        return None if t is None else t[:: int(self.recorded[name]["every"])]
 
     @property
     def step(self) -> np.ndarray:
@@ -323,7 +386,7 @@ class StageReader:
 
     @property
     def per_frame(self) -> list[str]:
-        skip = set(self.fields) | {"step", "time", "x", "y"}
+        skip = set(self.recorded) | {"step", "time", "x", "y"}
         return [k for k in self._f["frames"] if k not in skip]
 
     @property
@@ -347,13 +410,22 @@ class StageReader:
                 "extra": get_mapping(g["extra"]) if "extra" in g else {}}
 
     def to_xarray(self):
-        """An xarray.Dataset of the whole stage, loaded into memory."""
+        """An xarray.Dataset of the whole stage, loaded into memory. Arrays stored
+        every n-th frame get their own step dimension, step_<name>."""
         import xarray as xr
         fr = self._f["frames"]
         coords = {"step": self.step, "y": fr["y"][()], "x": fr["x"][()]}
         if self.time is not None:
             coords["time"] = ("step", self.time)
-        data = {name: (("step", "y", "x"), self.field(name)[:]) for name in self.fields}
+        data = {}
+        for name, spec in self.recorded.items():
+            arr = self.field(name)[:]
+            sdim = "step" if spec["every"] == 1 else f"step_{name}"
+            if sdim != "step":
+                coords[sdim] = self.steps_of(name)
+            dims = (sdim, "y", "x") if arr.shape[1:] == (len(coords["y"]), len(coords["x"])) \
+                else (sdim, *[f"{name}_{i}" for i in range(1, arr.ndim)])
+            data[name] = (dims, arr)
         data.update({name: ("step", self.values(name)) for name in self.per_frame})
         return xr.Dataset(data, coords=coords,
                           attrs={"stage": self.name, "index": self.index,

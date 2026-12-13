@@ -36,13 +36,17 @@ def assert_same_experiment(a, b):
         assert [(s["name"], s["status"], s["n_frames"]) for s in sa] == \
                [(s["name"], s["status"], s["n_frames"]) for s in sb]
         for x, y in zip(ra, rb):
-            np.testing.assert_array_equal(x.phi[:], y.phi[:])
+            assert x.recorded == y.recorded
+            for name in x.recorded:
+                np.testing.assert_array_equal(x.field(name)[:], y.field(name)[:])
             np.testing.assert_array_equal(x.step, y.step)
             if x.time is not None:
                 np.testing.assert_array_equal(x.time, y.time)
             for name in x.per_frame:
                 np.testing.assert_array_equal(x.values(name), y.values(name))
-            np.testing.assert_array_equal(x.final["fields"]["phi"], y.final["fields"]["phi"])
+            for name in x.state_fields:
+                np.testing.assert_array_equal(x.final["fields"][name], y.final["fields"][name])
+            assert x.final["extra"] == y.final["extra"]
             assert x.final["time"] == y.final["time"] or \
                 (np.isnan(x.final["time"]) and np.isnan(y.final["time"]))
 
@@ -58,43 +62,72 @@ def reference(tmp_path_factory):
 # 1. round trip --------------------------------------------------------------------
 def test_round_trip(reference):
     with Experiment.open(reference) as exp:
-        assert [s["name"] for s in exp.stages] == ["relax", "anneal", "minimize"]
+        assert [s["name"] for s in exp.stages] == ["relax", "anneal", "minimize", "noisy climb"]
         assert all(s["status"] == "complete" for s in exp.stages)
-        relax, anneal, mini = exp["relax"], exp["anneal"], exp["minimize"]
+        relax, anneal, mini, climb = (exp[n] for n in ("relax", "anneal", "minimize",
+                                                       "noisy climb"))
 
+        # experiment-level default: phi every frame, V every 5th, both float32
+        assert relax.recorded == {"phi": {"kind": "state", "dtype": "float32", "every": 1},
+                                  "V": {"kind": "state", "dtype": "float32", "every": 5}}
         assert relax.n_frames == 31 and relax.phi.shape == (31, 32, 36)
+        assert relax.V.shape == (7, 32, 36)                       # frames 0, 5, ..., 30
+        np.testing.assert_array_equal(relax.steps_of("V"), np.arange(0, 301, 50))
         assert relax.phi.dtype == np.float32
         assert relax.final["fields"]["phi"].dtype == np.float64
+        assert set(relax.final["fields"]) == {"phi", "V"} == set(relax.state_fields)
         assert relax.initial["phi"].dtype == np.float64
         np.testing.assert_array_equal(relax.step, np.arange(0, 301, 10))
         np.testing.assert_allclose(relax.time, relax.step * 0.05, rtol=1e-12)
-        # frame 0 is the stage's start state; energy was not written for it
         np.testing.assert_array_equal(relax.phi[0], toy.ToySim().phi.astype(np.float32))
         e = relax.values("energy")
         assert np.isnan(e[0]) and np.all(np.isfinite(e[1:]))
+        assert "__rng__" in relax.final["extra"]
 
-        # the vacancy edit is in anneal's frame 0, not in relax's final state
         d = anneal.initial["phi"] - relax.final["fields"]["phi"]
         assert d[5, 5] == 1.0 and np.count_nonzero(d) == 1
-        assert anneal.time[0] == relax.final["time"]        # time is cumulative
+        assert anneal.time[0] == relax.final["time"]
         assert anneal.varying == ["D"]
         np.testing.assert_allclose(anneal.values("D")[1:], 1.0 + 0.002 * anneal.step[:-1])
 
         assert mini.time is None and mini.attrs["evolution"] == "minimization"
-        assert mini.n_frames == 61
+        assert mini.n_frames == 61 and list(mini.recorded) == ["phi"]   # stage override
+        assert set(mini.final["fields"]) == {"phi", "V"}               # state still whole
+
+        # per-stage record: state, available and driver arrays, mixed dtype and stride
+        rec = climb.recorded
+        assert rec["noise"] == {"kind": "available", "dtype": "float64", "every": 2}
+        assert rec["phi_coarse"]["kind"] == "driver"
+        assert rec["phi_coarse"]["source"] == "phi_coarse"
+        assert climb.n_frames == 41
+        assert climb.V.shape[0] == 14 and climb.noise.shape[0] == 21
+        assert climb.noise.dtype == np.float64
+        assert np.all(climb.noise[0] == 0) and np.std(climb.noise[-1]) == pytest.approx(0.05, rel=0.2)
+        # V was switched on between stages and then moves one cell per frame
+        v0 = climb.initial["V"]
+        assert v0.max() == pytest.approx(0.2) and np.argmax(v0[16]) == 9
+        np.testing.assert_array_equal(climb.V[1], np.roll(v0, 3, axis=1).astype(np.float32))
+        from pfc_models.analysis.coarsen import coarsen
+        np.testing.assert_allclose(climb.phi_coarse[-1],
+                                   coarsen(climb.final["fields"]["phi"], 1.0, dx=0.5),
+                                   atol=1e-6)
+
         assert relax.params["label"] == "toy" and relax.params["meanDensity"] is None
         np.testing.assert_array_equal(relax.params["kvec"], [1.0, 2.0])
         assert relax.geometry["Nx"] == 36 and relax.geometry["dx"] == 0.5
         assert relax.attrs["code_host"]
 
         all_phi = exp.frames("phi")
-        assert all_phi["data"].shape[0] == 31 + 21 + 61
-        assert list(np.unique(all_phi["stage"])) == [0, 1, 2]
+        assert all_phi["data"].shape[0] == 31 + 21 + 61 + 41
+        assert list(np.unique(all_phi["stage"])) == [0, 1, 2, 3]
+        all_v = exp.frames("V")                       # minimize did not record V
+        assert list(np.unique(all_v["stage"])) == [0, 1, 3]
         assert exp.config == {"Nx": 36, "Ny": 32, "seed": 0}
 
     with h5py.File(reference / "experiment.h5", "r", locking=False) as m:
         table = m["stages"][()]
-        assert [r["name"].decode() for r in table] == ["relax", "anneal", "minimize"]
+        assert [r["name"].decode() for r in table] == ["relax", "anneal", "minimize",
+                                                       "noisy climb"]
         assert m["stage/relax/phi"].shape == (31, 32, 36)        # external link
     assert not (reference / "checkpoint.h5").exists()
 
@@ -116,6 +149,7 @@ def test_to_xarray(reference):
     with Experiment.open(reference) as exp:
         ds = exp["relax"].to_xarray()
         assert ds.phi.dims == ("step", "y", "x")
+        assert ds.V.dims == ("step_V", "y", "x")
         assert float(ds.time[-1]) == pytest.approx(15.0)
 
 
@@ -244,6 +278,63 @@ def test_stop_request_in_process(tmp_path):
     np.testing.assert_array_equal(sim.phi, ref.phi)
 
 
+def test_record_errors(tmp_path):
+    exp = _exp(tmp_path / "exp")
+    with pytest.raises(KeyError, match="not a state field"):
+        exp.stage("s", toy.ToySim(), _relax(2), record={"psi": {}})
+    exp = _exp(tmp_path / "exp2")
+    with pytest.raises(ValueError, match="model array"):
+        exp.stage("s", toy.ToySim(), _relax(2), record={"phi": lambda s: s.phi})
+    exp = _exp(tmp_path / "exp3")
+    with pytest.raises(ValueError, match="unknown options"):
+        exp.stage("s", toy.ToySim(), _relax(2), record={"phi": {"stride": 2}})
+
+
+def test_record_cannot_change_mid_stage(tmp_path):
+    root = tmp_path / "exp"
+    exp = _exp(root)
+
+    def body(st, sim):
+        for _ in range(6):
+            sim.TimeStep()
+            if st.step == 3:
+                exp.stop_requested = signal.SIGUSR1
+            st.write(sim, step=st.step + 1)
+
+    with pytest.raises(Preempted):
+        exp.stage("s", toy.ToySim(), body, record={"phi": {}, "V": {"every": 2}})
+    with pytest.raises(StageOrderError, match="Recording cannot change"):
+        _exp(root).stage("s", toy.ToySim(), _relax(3), record={"phi": {}})
+
+
+def test_noisy_stage_stop_resume_bit_exact(tmp_path):
+    def run(root, stop_at=None):
+        exp = _exp(root, checkpoint_every=4)
+
+        def body(st, sim):
+            while st.step < 30:
+                sim.Pot.V[...] = np.roll(sim.Pot.V, 1, axis=1)
+                sim.TimeStep()
+                if st.step + 1 == stop_at:
+                    exp.stop_requested = signal.SIGUSR1
+                st.write(sim, step=st.step + 1)
+
+        sim = toy.ToySim()
+        sim.Pot.V[3, :5] = 1.0
+        sim.Model.noise_amp = np.float64(0.1)
+        return exp.stage("noisy", sim, body,
+                         record={"phi": {}, "V": {}, "noise": {"dtype": np.float64}})
+
+    ref = run(tmp_path / "ref")
+    with pytest.raises(Preempted):
+        run(tmp_path / "cut", stop_at=13)       # last checkpoint was at 12
+    sim = run(tmp_path / "cut")
+    np.testing.assert_array_equal(sim.phi, ref.phi)
+    np.testing.assert_array_equal(sim.Pot.V, ref.Pot.V)
+    assert sim.State.rng.bit_generator.state == ref.State.rng.bit_generator.state
+    assert_same_experiment(tmp_path / "cut", tmp_path / "ref")
+
+
 def test_toml_writer_round_trip():
     import tomllib
     cfg = {"a": 1, "b": 2.5, "c": "x\"y", "d": [1, 2], "e": True, "f": float("inf"),
@@ -293,3 +384,53 @@ def test_logpfc_cpu_preempt_resume_bit_exact(tmp_path):
     np.testing.assert_array_equal(sim.phi, ref.phi)
     assert sim.t == ref.t
     assert_same_experiment(tmp_path / "cut", tmp_path / "ref")
+
+
+def test_logpfc_extv_potential_restored_bit_exact(tmp_path):
+    cp = pytest.importorskip("cupy")
+    try:
+        cp.cuda.runtime.getDeviceCount()
+    except Exception:
+        pytest.skip("no GPU")
+    from pfc_models.models.logpfc_extv import simulation as m
+
+    def build():
+        q = 1.0
+        a, h = 4 * np.pi / (np.sqrt(3) * q), 4 * np.pi / q
+        g = m.BuildGeometry(Nx=32, Ny=28, Lx=2 * a, Ly=h)
+        p = m.BuildLogPFCModel_withVacancyForce_Parameters(
+            Gamma=1.0, beta=0.5, q0=1.0, epsilon=-0.2145, g=-2.0, dt=7.5e-3,
+            meanDensity=0.74, V0=-1e-4, potWidth=10.0)
+        sim = m.BuildCupyGPU_Simulation(p, g)
+        X, Y = g.X, g.Y
+        phi = 0.74 * (1 + 0.3 * (2 * np.cos(np.sqrt(3) / 2 * X) * np.cos(Y / 2) + np.cos(Y)))
+        sim.State.phi[...] = cp.asarray(phi)
+        return sim
+
+    def run(root, stop_at=None):
+        exp = Experiment.create_or_open(root, "logpfc_extv", {"test": 1},
+                                        handle_signals=False, checkpoint_every=2)
+
+        def drive_v(st, sim):                  # V moves from its previous value, so
+            while st.step < 400:               # only a restore of V can recover it
+                sim._externalV.SetPotential(1.0, cp.roll(sim._externalV.V, 1, axis=1))
+                for _ in range(20):
+                    sim.TimeStep()
+                if st.step + 20 == stop_at:
+                    exp.stop_requested = signal.SIGUSR1
+                st.write(sim, step=st.step + 20)
+
+        sim = build()
+        sim._externalV.SetPotential_alongX(-1e-3, 1.0, 2.0, 5.0)
+        return exp.stage("driven", sim, drive_v, record={"phi": {}, "V": {"every": 2}})
+
+    ref = run(tmp_path / "ref")
+    with pytest.raises(Preempted):
+        run(tmp_path / "cut", stop_at=220)
+    sim = run(tmp_path / "cut")
+    np.testing.assert_array_equal(sim.phi.get(), ref.phi.get())
+    np.testing.assert_array_equal(sim._externalV.V.get(), ref._externalV.V.get())
+    assert_same_experiment(tmp_path / "cut", tmp_path / "ref")
+    with Experiment.open(tmp_path / "ref") as exp:
+        assert set(exp["driven"].final["fields"]) == {"phi", "V"}
+        assert exp["driven"].V.shape[0] == 11
