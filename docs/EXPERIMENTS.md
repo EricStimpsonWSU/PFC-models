@@ -41,34 +41,73 @@ data/<paper-or-model>/<experiment-id>/      YYYYMMDD-<model>-<hash>
 A completed stage file is never opened for writing again, so `rsync` can pull
 finished stages while the experiment is still running.
 
+## What is restored and what is recorded
+
+Two separate sets:
+
+| | stored per frame | restored on resume | declared by |
+|---|---|---|---|
+| **state fields**: phi, V (extv), velocity (hydro, later) | if recorded | always | model (`[state.fields]`) |
+| **available arrays**: noise, ... | on request | never | model (`[state.available]`) |
+| **driver arrays**: coarsened phi, ... | on request | never | driver (`record=`) |
+| **extra / RNG state**: M, generator state | no | always | model (`extra`, `rng`) |
+
+Restoring never depends on recording: the full state (every state field, extra
+and RNG state) is always in checkpoints, `/initial` and `/final`, float64.
+
+**Recording is chosen by the experiment.** `record=` on `Experiment` sets the
+default; `record=` on a stage replaces it for that stage. Each entry is a name
+mapped to options or a function:
+
+```python
+record = {
+    "phi": {},                                   # a state field, every frame, float32
+    "V": {"every": 10},                          # every 10th frame
+    "noise": {"dtype": np.float64, "every": 2},  # an available array, on request
+    "phi_coarse": lambda s: coarsen(s.phi, a / 2, s.Geometry),       # driver-defined
+    "mu_coarse": {"fn": my_mu, "dtype": np.float64, "every": 5},     # ... with options
+}
+```
+
+Without any `record=`, every state field is recorded every frame as float32.
+A stage's recording is fixed when it starts; resuming with a different
+`record=` raises `StageOrderError`. `pfc_models.analysis.coarsen(field, sigma,
+geometry)` is the shared Gaussian coarse-graining (NumPy or CuPy).
+
 ## Stage file
 
 ```
-/                   attrs: schema=1, experiment_id, index, name, parent,
+/                   attrs: schema=2, experiment_id, index, name, parent,
                            evolution = "dynamics" | "minimization", method,
                            model (catalogue slug), status = "running" | "complete"
-                           | "interrupted", created, completed, note, code (see below)
+                           | "interrupted", created, completed, note, code (see below),
+                           state_fields, recorded (JSON: kind, dtype, every per array)
 /params             attrs: the full parameter set at stage start (every stage,
                            even if unchanged); arrays as datasets
-/initial/<field>    float64 start state: the restart point when no checkpoint exists
-/initial_extra      attrs: the model's extra stepper state at stage start
+/initial/<field>    float64 state fields at stage start: the restart point when no
+                    checkpoint exists
+/initial_extra      attrs: extra stepper state and RNG state at stage start
 /geometry           attrs: Nx, Ny, Lx, Ly, dx, dy at stage start
-/frames/<field>     (n, Ny, Nx)  float32 by default; chunks (1, Ny, Nx);
-                                 maxshape (None, Ny, Nx); shuffle + gzip
+/frames/<array>     (m, Ny, Nx)  a recorded array, float32 unless asked; attrs kind
+                                 (state | available | driver) and every. It holds
+                                 frames 0, every, 2*every, ... so m = ceil(n/every);
+                                 chunks (1, Ny, Nx); shuffle + gzip
 /frames/step        (n,) int64   dimension scale on axis 0 of every field (always)
 /frames/time        (n,) float64 second dimension scale (dynamics stages only)
 /frames/<param>     (n,) float64 parameters declared as varying for this stage
                                  (annealing ramps, dx in a q0* search)
 /frames/<scalar>    (n,) float64 per-frame observables: free energy, residual
-/final/<field>      (Ny, Nx)     float64 end state, written on completion; this,
+/final/<field>      (Ny, Nx)     float64 state fields, written on completion; this,
                                  not the last float32 frame, seeds the next stage
-/final  attrs:      step, time; groups params and extra at completion
+/final  attrs:      step, time; groups params and extra (incl. RNG) at completion
 ```
 
 - **Frame 0** is the state the stage actually starts from (the vacancy already
   cut, the temperature already changed), not a copy of the previous stage's end.
-- **Fields** are those the model declares (below): `phi` for log-PFC, more
-  for the hydro variants. Complex fields are stored as h5py complex.
+- **Recorded arrays** are whatever `record=` chose (above). Complex arrays are
+  stored as h5py complex. Stage files written before 2026-12-13 afternoon are
+  schema 1 (phi only, no `recorded` attr) and are still read; resuming one with a
+  model that has since gained state fields keeps the driver's values for them.
 - **Precision:** `dtype=float64` per stage when needed. `/initial`, `/final`
   and the checkpoint are always float64.
 - **Compression:** shuffle + gzip level 1. Measured on the 160² glide frames
@@ -99,8 +138,8 @@ be rebuilt entirely from the stage files, which carry their own metadata.
 
 ## Checkpoint and preemption
 
-`checkpoint.h5`: float64 fields, step, time, params (including the current dt),
-the model's extra stepper state, stage index and name. Written to `.tmp`, then `os.replace` (atomic on one
+`checkpoint.h5`: float64 state fields, step, time, params (including the current
+dt), the model's extra stepper state and RNG state, stage index and name. Written to `.tmp`, then `os.replace` (atomic on one
 filesystem). Written every `checkpoint_every` frames or `checkpoint_minutes` of
 wall time, whichever comes first, and on a stop request.
 
@@ -167,8 +206,8 @@ stage recomputes it.
 `step` is supplied by the caller, because only the caller knows what one step
 is (a time step, a minimizer iteration).
 
-Options on `exp.stage`: `dtype`, `fields` (override), `varying=("epsilon",)`,
-`evolution`, `method`, `note`, `rebuild`.
+Options on `exp.stage`: `record`, `varying=("epsilon",)`, `evolution`,
+`method`, `note`, `rebuild`.
 
 ## Model contract
 
@@ -182,9 +221,28 @@ time       = "State.t"      # readable and assignable
 params     = "Model"        # vars() gives the parameter set
 geometry   = "Geometry"     # Nx, Ny, Lx, Ly, dx, dy
 extra      = ["State.M", "State.phi_min", "State.phi_max"]   # optional
+rng        = "State.rng"    # optional: generator whose state is saved and restored
 on_restore = "RestoreStepper"                                 # optional
-# fields defaults to [model].fields: attributes supporting x[...] = array
+
+[state.fields]              # restored; default: [model].fields, each its own path
+phi = "phi"
+V   = "_externalV.V"        # dotted paths; arrays supporting x[...] = array
+
+[state.available]           # recordable on request, never restored
+noise = "State.noise"       # a path ending in "()" is called
 ```
+
+`rng` accepts a NumPy `Generator` or `RandomState` (anything exposing
+`bit_generator.state` or `get_state()`); its state goes into checkpoints,
+`/initial_extra` and `/final/extra` as JSON. No catalogue model draws noise during
+its dynamics yet; a model that does should keep its generator and its last noise
+realization on the simulation and declare both. CuPy generators need checking
+before bit-exact GPU resume is claimed for them.
+
+logpfc_extv declares `V = "_externalV.V"` as a state field: the external
+potential is restored with phi, and `RestoreStepper()` recomputes `V_hat` and
+∇²V from it (as `SetPotential` does), so a potential the driver moves during a
+stage resumes exactly.
 
 **`extra` is load-bearing.** Anything besides the fields and time that the
 discrete trajectory depends on must be listed, or a resumed run silently
@@ -216,36 +274,44 @@ WSL and on Lustre) and skip stages whose status is `running` unless asked.
 
 ## Tests
 
-`tests/test_experiment_io.py` (12 pass, 2026-12-13, WSL venv, h5py 3.16 / HDF5 2.0):
+`tests/test_experiment_io.py` (17 tests, 2026-12-13, WSL venv, h5py 3.16 / HDF5 2.0,
+RTX 3050):
 
-1. Round trip of a three-stage toy experiment (dynamics, annealing with a
-   varying parameter, minimization): every value, attribute, link and the
+1. Round trip of a four-stage toy experiment (dynamics; annealing with a varying
+   parameter; minimization recording phi only; a noisy stage with a moving
+   potential recording phi, V every 3rd frame, noise as float64 every 2nd, and a
+   driver-defined coarsened phi): every value, attribute, stride, link and the
    manifest table.
 2. Kill test: 50 `SIGKILL`s at random moments; after each, every stage file and
-   the checkpoint open; the finished experiment equals the uninterrupted one
-   bit for bit (frames, steps, times, observables, final states).
+   the checkpoint open; the finished experiment equals the uninterrupted one bit
+   for bit (every recorded array, steps, times, observables, final state, RNG).
 3. Preemption: `SIGUSR1` → checkpoint, `interrupted`, exit 3; resubmit resumes
    and matches bit for bit.
 4. Skip: rerunning a finished experiment calls no stage body.
 5. Guards: parameter mismatch and `rebuild`, stage renamed, config changed,
-   `find_or_create` reusing an earlier date, in-process stop request, TOML writer.
-6. logpfc_cpu: preempted inside the first of two stages and resumed; bit-exact.
-7. `to_xarray` (skips where xarray is not installed).
+   unknown or clashing record names, recording changed mid-stage,
+   `find_or_create` reusing an earlier date, TOML writer.
+6. Noisy stage stopped and resumed in process: phi, V, noise frames and
+   generator state bit-exact.
+7. logpfc_cpu: preempted inside the first of two stages and resumed; bit-exact.
+8. logpfc_extv on the GPU with V moved from its previous value every frame:
+   preempted and resumed; phi and V bit-exact.
+9. `to_xarray` (skips where xarray is not installed).
 
 Real-model trial: the 1/8 glide series of
 `examples/logpfc_extv/.sandbox/run_glide_series.py`, rerun through
 `run_glide_experiment.py`, preempted at step 7200 and resubmitted: all 268
 frames equal the original `.npz` series. Output 21 MB (float32, gzip) against
-55 MB of float64 `.npz`.
+55 MB of float64 `.npz` (that run recorded phi only; schema 1).
 
 ## Open
 
-- Noise-driven models: bit-exact resume needs the RNG state in the
-  checkpoint. No current model draws noise during dynamics (only seeded
-  ansatz noise at setup), so deferred.
 - A cross-stage virtual dataset in the manifest (one array for a whole-
   experiment movie). Deferred; `exp.frames()` covers it.
 - A sync helper that `rsync`s only stages the manifest marks `complete`.
-- The loghydro models get their `[state]` table when they are migrated.
+- The loghydro models get their `[state]` table (velocity as a state field) when
+  they are migrated.
+- Recording an array only when it changed (V through long static stretches);
+  `every` covers most of the need for now.
 - `to_xarray` loads a whole stage into memory; a lazy (dask) variant if stages
   outgrow RAM.

@@ -58,6 +58,10 @@ self-contained `simulation.py` per model variant.
   through `RestoreStepper()`, a no-physics-change split of `OptimizeM`). Validated by
   50-kill and preemption tests and by a resumed logpfc_extv glide run bit-identical to the
   original 268-frame series.
+  Restoring and recording are separate: the model declares state fields (restored; extv's
+  external potential V is one), available arrays (e.g. noise) and RNG state; the
+  experiment chooses what each stage records (`record=`: dtype, every n-th frame,
+  driver-defined arrays such as coarsened phi).
 
 ## Open
 
