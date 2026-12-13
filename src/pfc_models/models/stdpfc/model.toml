@@ -13,6 +13,11 @@ order          = 1
 external_V     = false
 status         = "active"
 
+[state]                           # where docs/EXPERIMENTS.md finds the state; fields = [model].fields
+time     = "State.t"
+params   = "Model"
+geometry = "Geometry"
+
 [provenance]
 # Authored in-repo, not migrated from the legacy tree; `migrated = true` records
 # that nothing is pending from elsewhere.
